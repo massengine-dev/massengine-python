@@ -278,10 +278,10 @@ class TestMassEngineClient(unittest.TestCase):
         _MockGatewayHandler.get_db_405 = False
 
     def test_sdk_lifecycle_and_user_agent(self) -> None:
-        self.assertEqual(massengine.__version__, "1.2.0")
+        self.assertEqual(massengine.__version__, "1.2.1")
         admin = MassEngineClient(base_url=self.base_url, api_key="  admin-key  ")
         self.assertEqual(admin.health()["status"], "ok")
-        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.2.0")
+        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.2.1")
         r_ok = admin.ready()
         self.assertTrue(r_ok["ready"])
         self.assertEqual(r_ok["unavailable_shards"], [])
@@ -695,6 +695,55 @@ class TestMassEngineClient(unittest.TestCase):
         self.assertTrue(admin.flush()["flushed"])
         self.assertTrue(admin.compact()["compacted"])
         self.assertEqual(admin.delete_tenant("acme"), 2)
+
+    def test_api_parity_v121(self) -> None:
+        default_client = MassEngineClient()
+        self.assertEqual(default_client.base_url, "http://localhost:8080")
+        self.assertEqual(massengine.__version__, "1.2.1")
+
+        # Database creation with ttl_days, time_bucket_days, append_only
+        client = MassEngineClient(base_url=self.base_url, api_key="meadm_test")
+        _MockGatewayHandler.recorded_bodies.clear()
+        _MockGatewayHandler.recorded_paths.clear()
+        client.create_database(
+            "acme",
+            "events",
+            data_type="int8",
+            ttl_days=30,
+            time_bucket_days=1,
+            append_only=True,
+        )
+        db_body = json.loads(_MockGatewayHandler.recorded_bodies[-1])
+        self.assertEqual(db_body["ttl_days"], 30)
+        self.assertEqual(db_body["time_bucket_days"], 1)
+        self.assertTrue(db_body["append_only"])
+
+        # Doc with doc_id (without string id) and no_ttl + batch_size on import_tenant
+        imported = client.import_tenant(
+            "acme",
+            [
+                Doc(doc_id=42, vector=[1.0, 0.0], no_ttl=True),
+                {"id": "str-doc", "vector": [0.0, 1.0], "no_ttl": True},
+            ],
+            database="events",
+            batch_size=500,
+        )
+        self.assertEqual(imported, 2)
+        self.assertIn("database=events", _MockGatewayHandler.recorded_paths[-1])
+        self.assertIn("batch_size=500", _MockGatewayHandler.recorded_paths[-1])
+
+        with self.assertRaises(ValueError):
+            Doc(vector=[1.0, 0.0]).to_dict()
+        with self.assertRaises(ValueError):
+            client.import_tenant("acme", [Doc(id="x", vector=[1.0, 0.0])], batch_size=5000)
+
+        # Effort validation in SearchRequest / search / batch_search
+        client.search("acme", vector=[1.0, 0.0], k=5, effort=50)
+        self.assertEqual(json.loads(_MockGatewayHandler.recorded_bodies[-1])["effort"], 50)
+        with self.assertRaises(ValueError):
+            client.search("acme", vector=[1.0, 0.0], k=5, effort=101)
+        with self.assertRaises(ValueError):
+            client.batch_search([{"tenant": "acme", "vector": [1.0, 0.0], "effort": 0}])
 
 
 if __name__ == "__main__":
