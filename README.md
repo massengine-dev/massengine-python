@@ -32,7 +32,7 @@ client.ingest(
     ],
 )
 
-# 2. Dense vector search with rich metadata filter operators
+# 2. Dense vector search with rich metadata filter operators ($eq/$ne/$in/$nin/$gt/$gte/$lt/$lte/$contains + $and/$or/$nor)
 res = client.search(
     "acme-prod",
     vector=[0.12, -0.44, 0.88, 0.05],
@@ -42,6 +42,7 @@ res = client.search(
         "department": {"$in": ["security", "legal"]},
         "clearance": {"$gte": 2},
         "tags": {"$contains": "soc2"},
+        "$nor": [{"status": "archived"}],
     },
 )
 print(res["hits"])
@@ -73,7 +74,7 @@ print(usage)
 Create isolated databases within a tenant and scope operations using `database=` (pass `tenant=""` when authenticating with a tenant-scoped `mk_...` key):
 
 ```python
-client.create_database("", "analytics", data_type="int8")
+client.create_database("", "analytics", data_type="int8", ttl_days=30, time_bucket_days=1, append_only=True)
 
 client.ingest(
     "",

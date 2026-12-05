@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-SDK_VERSION = "1.2.0"
+SDK_VERSION = "1.2.1"
 USER_AGENT = f"massengine-python/{SDK_VERSION}"
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_ERROR_RESPONSE_BYTES = 65536               # 64 KiB
@@ -149,27 +149,47 @@ def _extract_error_message(raw_text: str) -> str:
     return msg
 
 
+def _validate_doc_id_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("doc_id must be a uint64 integer")
+    return val
+
+
+def _validate_effort(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 100:
+        raise ValueError("effort must be an integer between 1 and 100")
+    return val
+
+
 @dataclass
 class Doc:
     """Represents a document for ingestion or export."""
 
-    id: str
-    vector: Sequence[float]
+    id: str = ""
+    vector: Sequence[float] = ()
+    doc_id: Optional[int] = None
     date: Optional[int] = None
     category: Optional[int] = None
+    no_ttl: bool = False
     metadata: Optional[Dict[str, Any]] = None
     database: Optional[str] = None
     sparse_indices: Optional[Sequence[int]] = None
     sparse_values: Optional[Sequence[float]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        _escape_doc_id(self.id)
+        if self.id == "" and self.doc_id is None:
+            raise ValueError("document requires a non-empty id or integer doc_id")
+        if self.id != "":
+            _escape_doc_id(self.id)
         vec = _validate_vector(self.vector)
         sparse = _validate_sparse(self.sparse_indices, self.sparse_values)
         out: Dict[str, Any] = {
-            "id": self.id,
             "vector": vec,
         }
+        if self.id != "":
+            out["id"] = self.id
+        if self.doc_id is not None:
+            out["doc_id"] = _validate_doc_id_int(self.doc_id)
         if sparse is not None:
             out["sparse_indices"] = sparse[0]
             out["sparse_values"] = sparse[1]
@@ -180,6 +200,8 @@ class Doc:
             out["date"] = int(self.date)
         if self.category is not None:
             out["category"] = int(self.category)
+        if self.no_ttl:
+            out["no_ttl"] = True
         if self.metadata is not None:
             out["metadata"] = self.metadata
         return out
@@ -200,6 +222,7 @@ class SearchRequest:
     metadata_filter: Optional[Dict[str, Any]] = None
     offset: int = 0
     min_score: Optional[float] = None
+    effort: Optional[int] = None
     rerank_pool: Optional[int] = None
     nprobe: Optional[int] = None
     skip_meta: bool = False
@@ -245,6 +268,8 @@ class SearchRequest:
             out["offset"] = int(self.offset)
         if self.min_score is not None:
             out["min_score"] = _validate_min_score(self.min_score)
+        if self.effort is not None:
+            out["effort"] = _validate_effort(self.effort)
         if self.rerank_pool:
             out["rerank_pool"] = int(self.rerank_pool)
         if self.nprobe:
@@ -293,7 +318,7 @@ class MassEngineClient:
 
     def __init__(
         self,
-        base_url: str = "http://localhost:8081",
+        base_url: str = "http://localhost:8080",
         api_key: Optional[str] = None,
         timeout: float = 30.0,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
@@ -453,7 +478,14 @@ class MassEngineClient:
             return d.to_dict()
         if not isinstance(d, dict):
             raise ValueError("document must be a Doc or dict")
-        cls._esc_doc_id(d.get("id"))  # type: ignore[arg-type]
+        raw_id = d.get("id")
+        raw_doc_id = d.get("doc_id")
+        if (raw_id is None or raw_id == "") and raw_doc_id is None:
+            raise ValueError("document requires a non-empty id or integer doc_id")
+        if raw_id is not None and raw_id != "":
+            cls._esc_doc_id(raw_id)  # type: ignore[arg-type]
+        if raw_doc_id is not None:
+            _validate_doc_id_int(raw_doc_id)
         if "vector" in d:
             _validate_vector(d.get("vector"))
         if "sparse_indices" in d or "sparse_values" in d:
@@ -493,6 +525,7 @@ class MassEngineClient:
         metadata_filter: Optional[Dict[str, Any]] = None,
         offset: int = 0,
         min_score: Optional[float] = None,
+        effort: Optional[int] = None,
         rerank_pool: Optional[int] = None,
         nprobe: Optional[int] = None,
         skip_meta: bool = False,
@@ -516,6 +549,7 @@ class MassEngineClient:
             metadata_filter=metadata_filter,
             offset=offset,
             min_score=min_score,
+            effort=effort,
             rerank_pool=rerank_pool,
             nprobe=nprobe,
             skip_meta=skip_meta,
@@ -567,6 +601,8 @@ class MassEngineClient:
                     q_copy["hybrid_alpha"] = _validate_hybrid_alpha(q_copy["hybrid_alpha"])
                 if q_copy.get("min_score") is not None:
                     q_copy["min_score"] = _validate_min_score(q_copy["min_score"])
+                if q_copy.get("effort") is not None:
+                    q_copy["effort"] = _validate_effort(q_copy["effort"])
                 if q_copy.get("tenant"):
                     self._esc_tenant(q_copy["tenant"])
                 if q_copy.get("database"):
@@ -647,11 +683,17 @@ class MassEngineClient:
         docs: Iterable[Union[Doc, Dict[str, Any]]],
         *,
         database: str = "",
+        batch_size: int = 0,
     ) -> int:
         """Streams a collection of documents into `tenant` via NDJSON."""
         esc_tenant = self._validate_optional_tenant(tenant)
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 0 or batch_size > 4096:
+            raise ValueError("batch_size must be between 1 and 4096")
         base_path = "/v1/import" if esc_tenant == "" else f"/v1/tenants/{esc_tenant}/import"
         path = self._append_db_query(base_path, database)
+        if batch_size > 0:
+            sep = "&" if "?" in path else "?"
+            path = f"{path}{sep}batch_size={batch_size}"
         lines = [json.dumps(self._serialize_doc(d), allow_nan=False) for d in docs]
         payload = ("\n".join(lines) + "\n").encode("utf-8")
         req = urllib.request.Request(
@@ -735,6 +777,9 @@ class MassEngineClient:
         rf: int = 0,
         data_type: str = "",
         mode: str = "",
+        ttl_days: int = 0,
+        time_bucket_days: int = 0,
+        append_only: bool = False,
     ) -> Dict[str, Any]:
         """Creates or updates a named database under `tenant` (or the bound `mk_...` key's tenant)."""
         esc_tenant = self._validate_optional_tenant(tenant)
@@ -749,6 +794,12 @@ class MassEngineClient:
             body["data_type"] = data_type
         if mode:
             body["mode"] = mode
+        if ttl_days > 0:
+            body["ttl_days"] = int(ttl_days)
+        if time_bucket_days > 0:
+            body["time_bucket_days"] = int(time_bucket_days)
+        if append_only:
+            body["append_only"] = True
         resp = self._request_json("POST", path, body)
         if isinstance(resp, dict) and isinstance(resp.get("database"), dict):
             db_obj = dict(resp["database"])
