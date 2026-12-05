@@ -11,12 +11,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-SDK_VERSION = "1.2.1"
+SDK_VERSION = "1.2.2"
 USER_AGENT = f"massengine-python/{SDK_VERSION}"
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_ERROR_RESPONSE_BYTES = 65536               # 64 KiB
 _MAX_LINE_READ_CHUNK = 4 * 1024 * 1024
 _MAX_SPARSE_TERMS = 65536
+_MAX_DOC_ID = (1 << 43) - 2
+_MAX_COORD_ABS = 1e15
+_MAX_BATCH_SEARCH_SIZE = 4096
+_MAX_BATCH_GET_SIZE = 1000
 
 
 class MassEngineError(Exception):
@@ -75,8 +79,8 @@ def _validate_finite_float_seq(vector: Any, label: str = "vector") -> List[float
         raise ValueError(f"{label} must be a sequence of finite numbers") from None
     out: List[float] = []
     for v in raw:
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-            raise ValueError(f"{label} must contain only finite numbers")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or abs(float(v)) > _MAX_COORD_ABS:
+            raise ValueError(f"{label} must contain only finite numbers within bounds")
         out.append(float(v))
     return out
 
@@ -149,9 +153,32 @@ def _extract_error_message(raw_text: str) -> str:
     return msg
 
 
+def _check_int(val: Any, label: str, lo: int, hi: Optional[int] = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < lo or (hi is not None and val > hi):
+        bound_desc = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+        raise ValueError(f"{label} must be an integer in {bound_desc}")
+    return val
+
+
+def _check_bool(val: Any, label: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{label} must be a bool")
+    return val
+
+
+def _validate_uint16_seq(vals: Any, label: str) -> List[int]:
+    if isinstance(vals, (str, bytes, bytearray)):
+        raise ValueError(f"{label} must be a sequence of uint16 integers")
+    try:
+        items = list(vals)
+    except TypeError:
+        raise ValueError(f"{label} must be a sequence of uint16 integers") from None
+    return [_check_int(item, label, 0, 65535) for item in items]
+
+
 def _validate_doc_id_int(val: Any) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 0xFFFFFFFFFFFFFFFF:
-        raise ValueError("doc_id must be a uint64 integer")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > _MAX_DOC_ID:
+        raise ValueError(f"doc_id must be an integer in [0, {_MAX_DOC_ID}]")
     return val
 
 
@@ -197,10 +224,10 @@ class Doc:
             _validate_identifier(self.database, "database")
             out["database"] = self.database
         if self.date is not None:
-            out["date"] = int(self.date)
+            out["date"] = _check_int(self.date, "date", 0, 65535)
         if self.category is not None:
-            out["category"] = int(self.category)
-        if self.no_ttl:
+            out["category"] = _check_int(self.category, "category", 0, 65535)
+        if _check_bool(self.no_ttl, "no_ttl"):
             out["no_ttl"] = True
         if self.metadata is not None:
             out["metadata"] = self.metadata
@@ -245,7 +272,7 @@ class SearchRequest:
             raise ValueError("search requires a non-empty vector, query_text, or sparse_indices")
 
         out: Dict[str, Any] = {
-            "k": int(self.k),
+            "k": _check_int(self.k, "k", 1, 1000),
         }
         if len(vec) > 0:
             out["vector"] = vec
@@ -264,30 +291,37 @@ class SearchRequest:
             out["database"] = self.database
         if self.metadata_filter is not None:
             out["metadata_filter"] = self.metadata_filter
-        if self.offset:
-            out["offset"] = int(self.offset)
+        offset_val = _check_int(self.offset, "offset", 0, 10000)
+        if offset_val > 0:
+            out["offset"] = offset_val
         if self.min_score is not None:
             out["min_score"] = _validate_min_score(self.min_score)
         if self.effort is not None:
             out["effort"] = _validate_effort(self.effort)
-        if self.rerank_pool:
-            out["rerank_pool"] = int(self.rerank_pool)
-        if self.nprobe:
-            out["nprobe"] = int(self.nprobe)
-        if self.skip_meta:
+        if self.rerank_pool is not None:
+            rp_val = _check_int(self.rerank_pool, "rerank_pool", 0)
+            if rp_val > 0:
+                out["rerank_pool"] = rp_val
+        if self.nprobe is not None:
+            np_val = _check_int(self.nprobe, "nprobe", 0)
+            if np_val > 0:
+                out["nprobe"] = np_val
+        if _check_bool(self.skip_meta, "skip_meta"):
             out["skip_meta"] = True
         if self.min_date is not None:
-            out["min_date"] = int(self.min_date)
+            out["min_date"] = _check_int(self.min_date, "min_date", 0, 65535)
         if self.max_date is not None:
-            out["max_date"] = int(self.max_date)
+            out["max_date"] = _check_int(self.max_date, "max_date", 0, 65535)
         if self.category is not None:
-            out["category"] = int(self.category)
-        if self.categories:
-            out["categories"] = [int(c) for c in self.categories]
+            out["category"] = _check_int(self.category, "category", 0, 65535)
+        if self.categories is not None:
+            cats = _validate_uint16_seq(self.categories, "categories")
+            if cats:
+                out["categories"] = cats
         if self.min_doc_id is not None:
-            out["min_doc_id"] = int(self.min_doc_id)
+            out["min_doc_id"] = _check_int(self.min_doc_id, "min_doc_id", 0, _MAX_DOC_ID)
         if self.max_doc_id is not None:
-            out["max_doc_id"] = int(self.max_doc_id)
+            out["max_doc_id"] = _check_int(self.max_doc_id, "max_doc_id", 0, _MAX_DOC_ID)
         return out
 
 
@@ -303,13 +337,15 @@ class TenantQuota:
     suspended: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
+        if isinstance(self.max_qps, bool) or not isinstance(self.max_qps, (int, float)) or not math.isfinite(float(self.max_qps)) or float(self.max_qps) < 0:
+            raise ValueError("max_qps must be a finite non-negative number")
         return {
             "plan": self.plan,
-            "max_docs": int(self.max_docs),
-            "max_bytes": int(self.max_bytes),
+            "max_docs": _check_int(self.max_docs, "max_docs", 0, 0xFFFFFFFFFFFFFFFF),
+            "max_bytes": _check_int(self.max_bytes, "max_bytes", 0, 0xFFFFFFFFFFFFFFFF),
             "max_qps": float(self.max_qps),
-            "burst": int(self.burst),
-            "suspended": bool(self.suspended),
+            "burst": _check_int(self.burst, "burst", 0, 0xFFFFFFFFFFFFFFFF),
+            "suspended": _check_bool(self.suspended, "suspended"),
         }
 
 
@@ -348,18 +384,21 @@ class MassEngineClient:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url must be a valid http or https URL")
         cleaned = base_url.strip().rstrip("/")
-        if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in ("?", "#", "\\") for ch in cleaned):
             raise ValueError("base_url contains invalid characters")
         parsed = urllib.parse.urlsplit(cleaned)
         if (
             parsed.scheme not in ("http", "https")
             or not parsed.netloc
+            or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
             or parsed.query
             or parsed.fragment
         ):
             raise ValueError("base_url must use http or https scheme with a valid host")
+        if any(seg in (".", "..") for seg in parsed.path.split("/")):
+            raise ValueError("base_url must not contain dot path segments")
         return cleaned
 
     @staticmethod
@@ -486,13 +525,24 @@ class MassEngineClient:
             cls._esc_doc_id(raw_id)  # type: ignore[arg-type]
         if raw_doc_id is not None:
             _validate_doc_id_int(raw_doc_id)
-        if "vector" in d:
-            _validate_vector(d.get("vector"))
+        if "vector" not in d:
+            raise ValueError("document requires a non-empty vector")
+        out = dict(d)
+        out["vector"] = _validate_vector(d.get("vector"))
         if "sparse_indices" in d or "sparse_values" in d:
-            _validate_sparse(d.get("sparse_indices"), d.get("sparse_values"))
+            sparse = _validate_sparse(d.get("sparse_indices"), d.get("sparse_values"))
+            if sparse is not None:
+                out["sparse_indices"] = sparse[0]
+                out["sparse_values"] = sparse[1]
         if d.get("database"):
             cls._esc_database(d["database"])
-        return d
+        if d.get("date") is not None:
+            out["date"] = _check_int(d["date"], "date", 0, 65535)
+        if d.get("category") is not None:
+            out["category"] = _check_int(d["category"], "category", 0, 65535)
+        if "no_ttl" in d and d["no_ttl"] is not None:
+            out["no_ttl"] = _check_bool(d["no_ttl"], "no_ttl")
+        return out
 
     def ingest(
         self,
@@ -504,6 +554,8 @@ class MassEngineClient:
         """Inserts or upserts a batch of documents into `tenant` (or the bound `mk_...` key's tenant when empty)."""
         esc_tenant = self._validate_optional_tenant(tenant)
         db = self._validate_optional_database(database)
+        if not docs:
+            raise ValueError("docs must be non-empty")
         serialized = [self._serialize_doc(d) for d in docs]
         path = "/v1/ingest" if esc_tenant == "" else f"/v1/tenants/{esc_tenant}/ingest"
         body: Dict[str, Any] = {"docs": serialized}
@@ -570,8 +622,8 @@ class MassEngineClient:
         database: str = "",
     ) -> Dict[str, Any]:
         """Executes multiple dense, lexical, sparse, or hybrid search queries in a single round-trip."""
-        if not queries:
-            raise ValueError("queries must be non-empty")
+        if not queries or len(queries) > _MAX_BATCH_SEARCH_SIZE:
+            raise ValueError(f"queries length must be between 1 and {_MAX_BATCH_SEARCH_SIZE}")
         esc_tenant = self._validate_optional_tenant(tenant)
         db = self._validate_optional_database(database)
         serialized: List[Dict[str, Any]] = []
@@ -597,6 +649,28 @@ class MassEngineClient:
                 if sparse is not None:
                     q_copy["sparse_indices"] = sparse[0]
                     q_copy["sparse_values"] = sparse[1]
+                if "k" in q_copy and q_copy["k"] is not None:
+                    q_copy["k"] = _check_int(q_copy["k"], "k", 1, 1000)
+                if q_copy.get("offset") is not None:
+                    q_copy["offset"] = _check_int(q_copy["offset"], "offset", 0, 10000)
+                if q_copy.get("rerank_pool") is not None:
+                    q_copy["rerank_pool"] = _check_int(q_copy["rerank_pool"], "rerank_pool", 0)
+                if q_copy.get("nprobe") is not None:
+                    q_copy["nprobe"] = _check_int(q_copy["nprobe"], "nprobe", 0)
+                if "skip_meta" in q_copy and q_copy["skip_meta"] is not None:
+                    q_copy["skip_meta"] = _check_bool(q_copy["skip_meta"], "skip_meta")
+                if q_copy.get("min_date") is not None:
+                    q_copy["min_date"] = _check_int(q_copy["min_date"], "min_date", 0, 65535)
+                if q_copy.get("max_date") is not None:
+                    q_copy["max_date"] = _check_int(q_copy["max_date"], "max_date", 0, 65535)
+                if q_copy.get("category") is not None:
+                    q_copy["category"] = _check_int(q_copy["category"], "category", 0, 65535)
+                if q_copy.get("categories") is not None:
+                    q_copy["categories"] = _validate_uint16_seq(q_copy["categories"], "categories")
+                if q_copy.get("min_doc_id") is not None:
+                    q_copy["min_doc_id"] = _check_int(q_copy["min_doc_id"], "min_doc_id", 0, _MAX_DOC_ID)
+                if q_copy.get("max_doc_id") is not None:
+                    q_copy["max_doc_id"] = _check_int(q_copy["max_doc_id"], "max_doc_id", 0, _MAX_DOC_ID)
                 if q_copy.get("hybrid_alpha") is not None:
                     q_copy["hybrid_alpha"] = _validate_hybrid_alpha(q_copy["hybrid_alpha"])
                 if q_copy.get("min_score") is not None:
@@ -646,10 +720,10 @@ class MassEngineClient:
         if metadata is not None:
             body["metadata"] = metadata
         if date is not None:
-            body["date"] = int(date)
+            body["date"] = _check_int(date, "date", 0, 65535)
         if category is not None:
-            body["category"] = int(category)
-        if replace_metadata:
+            body["category"] = _check_int(category, "category", 0, 65535)
+        if _check_bool(replace_metadata, "replace_metadata"):
             body["replace_metadata"] = True
         return self._request_json("PATCH", self._doc_path(tenant, doc_id), body)
 
@@ -664,6 +738,8 @@ class MassEngineClient:
         esc_tenant = self._validate_optional_tenant(tenant)
         db = self._validate_optional_database(database)
         id_list = list(ids)
+        if not id_list or len(id_list) > _MAX_BATCH_GET_SIZE:
+            raise ValueError(f"ids length must be between 1 and {_MAX_BATCH_GET_SIZE}")
         for doc_id in id_list:
             self._esc_doc_id(doc_id)
         path = "/v1/docs/batch-get" if esc_tenant == "" else f"/v1/tenants/{esc_tenant}/docs/batch-get"
@@ -784,21 +860,26 @@ class MassEngineClient:
         """Creates or updates a named database under `tenant` (or the bound `mk_...` key's tenant)."""
         esc_tenant = self._validate_optional_tenant(tenant)
         self._esc_database(database)
+        ns_val = _check_int(num_shards, "num_shards", 0)
+        rf_val = _check_int(rf, "rf", 0)
+        ttl_val = _check_int(ttl_days, "ttl_days", 0, 65535)
+        tb_val = _check_int(time_bucket_days, "time_bucket_days", 0, 3650)
+        ao_val = _check_bool(append_only, "append_only")
         path = "/v1/databases" if esc_tenant == "" else f"/v1/tenants/{esc_tenant}/databases"
         body: Dict[str, Any] = {"database": database}
-        if num_shards > 0:
-            body["num_shards"] = int(num_shards)
-        if rf > 0:
-            body["rf"] = int(rf)
+        if ns_val > 0:
+            body["num_shards"] = ns_val
+        if rf_val > 0:
+            body["rf"] = rf_val
         if data_type:
             body["data_type"] = data_type
         if mode:
             body["mode"] = mode
-        if ttl_days > 0:
-            body["ttl_days"] = int(ttl_days)
-        if time_bucket_days > 0:
-            body["time_bucket_days"] = int(time_bucket_days)
-        if append_only:
+        if ttl_val > 0:
+            body["ttl_days"] = ttl_val
+        if tb_val > 0:
+            body["time_bucket_days"] = tb_val
+        if ao_val:
             body["append_only"] = True
         resp = self._request_json("POST", path, body)
         if isinstance(resp, dict) and isinstance(resp.get("database"), dict):
@@ -843,6 +924,10 @@ class MassEngineClient:
 
     def create_tenant_key(self, tenant: str, key: str = "") -> str:
         """Creates or registers a tenant-scoped RBAC API key (requires admin key)."""
+        if key != "":
+            validated = self._validate_api_key(key)
+            if validated != key:
+                raise ValueError("custom API key must not contain leading or trailing whitespace")
         resp = self._request_json(
             "POST",
             f"/v1/tenants/{self._esc_tenant(tenant)}/keys",
@@ -852,6 +937,9 @@ class MassEngineClient:
 
     def revoke_tenant_key(self, tenant: str, key: str) -> Dict[str, Any]:
         """Revokes a tenant-scoped RBAC API key (requires admin key)."""
+        validated = self._validate_api_key(key)
+        if not validated or validated != key:
+            raise ValueError("valid non-empty API key is required for revocation")
         return self._request_json(
             "DELETE",
             f"/v1/tenants/{self._esc_tenant(tenant)}/keys",
@@ -864,7 +952,25 @@ class MassEngineClient:
         quota: Union[TenantQuota, Dict[str, Any]],
     ) -> Dict[str, Any]:
         """Sets a tenant's plan tier, max_docs/max_bytes caps, max_qps limit, and suspension status."""
-        q_dict = quota.to_dict() if isinstance(quota, TenantQuota) else quota
+        if isinstance(quota, TenantQuota):
+            q_dict = quota.to_dict()
+        elif isinstance(quota, dict):
+            q_dict = dict(quota)
+            if q_dict.get("max_docs") is not None:
+                q_dict["max_docs"] = _check_int(q_dict["max_docs"], "max_docs", 0, 0xFFFFFFFFFFFFFFFF)
+            if q_dict.get("max_bytes") is not None:
+                q_dict["max_bytes"] = _check_int(q_dict["max_bytes"], "max_bytes", 0, 0xFFFFFFFFFFFFFFFF)
+            if q_dict.get("burst") is not None:
+                q_dict["burst"] = _check_int(q_dict["burst"], "burst", 0, 0xFFFFFFFFFFFFFFFF)
+            if q_dict.get("max_qps") is not None:
+                qps = q_dict["max_qps"]
+                if isinstance(qps, bool) or not isinstance(qps, (int, float)) or not math.isfinite(float(qps)) or float(qps) < 0:
+                    raise ValueError("max_qps must be a finite non-negative number")
+                q_dict["max_qps"] = float(qps)
+            if "suspended" in q_dict and q_dict["suspended"] is not None:
+                q_dict["suspended"] = _check_bool(q_dict["suspended"], "suspended")
+        else:
+            raise ValueError("quota must be a TenantQuota or dict")
         resp = self._request_json(
             "PUT",
             f"/v1/tenants/{self._esc_tenant(tenant)}/quota",

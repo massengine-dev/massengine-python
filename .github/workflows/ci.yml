@@ -38,13 +38,24 @@ jobs:
           python-version: "3.12"
       - name: Build sdist and wheel
         run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PYPROJECT_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          MOD_VER="$(python3 -c 'import massengine; print(massengine.__version__)')"
+          if [ "${TAG_VER}" != "${PYPROJECT_VER}" ] || [ "${TAG_VER}" != "${MOD_VER}" ]; then
+            echo "Version mismatch: tag=${TAG_VER} pyproject=${PYPROJECT_VER} module=${MOD_VER}" >&2
+            exit 1
+          fi
           rm -rf dist
-          python3 -m pip install --upgrade build twine
+          python3 -m pip install build==1.2.2.post1 twine==6.1.0
           python3 -m build
           twine check dist/*
       - name: Publish to PyPI
-        if: env.TWINE_PASSWORD != ''
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: twine upload dist/*
+        run: |
+          if [ -z "${TWINE_PASSWORD:-}" ]; then
+            echo "Skipping: PYPI_API_TOKEN not configured"
+            exit 0
+          fi
+          twine upload dist/*
