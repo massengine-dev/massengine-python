@@ -278,10 +278,10 @@ class TestMassEngineClient(unittest.TestCase):
         _MockGatewayHandler.get_db_405 = False
 
     def test_sdk_lifecycle_and_user_agent(self) -> None:
-        self.assertEqual(massengine.__version__, "1.2.1")
+        self.assertEqual(massengine.__version__, "1.2.2")
         admin = MassEngineClient(base_url=self.base_url, api_key="  admin-key  ")
         self.assertEqual(admin.health()["status"], "ok")
-        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.2.1")
+        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.2.2")
         r_ok = admin.ready()
         self.assertTrue(r_ok["ready"])
         self.assertEqual(r_ok["unavailable_shards"], [])
@@ -699,7 +699,7 @@ class TestMassEngineClient(unittest.TestCase):
     def test_api_parity_v121(self) -> None:
         default_client = MassEngineClient()
         self.assertEqual(default_client.base_url, "http://localhost:8080")
-        self.assertEqual(massengine.__version__, "1.2.1")
+        self.assertEqual(massengine.__version__, "1.2.2")
 
         # Database creation with ttl_days, time_bucket_days, append_only
         client = MassEngineClient(base_url=self.base_url, api_key="meadm_test")
@@ -744,6 +744,58 @@ class TestMassEngineClient(unittest.TestCase):
             client.search("acme", vector=[1.0, 0.0], k=5, effort=101)
         with self.assertRaises(ValueError):
             client.batch_search([{"tenant": "acme", "vector": [1.0, 0.0], "effort": 0}])
+
+        # Security & parity audit v1.2.2 checks
+        for bad_url in [
+            "http://localhost:8080?",
+            "http://localhost:8080#",
+            "http://localhost:8080\\bad",
+            "http://:8080",
+            "http://localhost:8080/v1/../admin",
+        ]:
+            with self.assertRaises(ValueError, msg=f"base_url={bad_url}"):
+                MassEngineClient(base_url=bad_url)
+
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "d", ttl_days=70000)
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "d", ttl_days=-5)
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "d", ttl_days=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "d", time_bucket_days=3651)
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "d", append_only="false")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            client.ingest("acme", [])
+        with self.assertRaises(ValueError):
+            client.ingest("acme", [{"id": "no-vec"}])
+        with self.assertRaises(ValueError):
+            Doc(doc_id=1 << 44, vector=[1.0, 0.0]).to_dict()
+        with self.assertRaises(ValueError):
+            Doc(id="x", vector=[1e20, 0.0]).to_dict()
+        with self.assertRaises(ValueError):
+            Doc(id="x", vector=[1.0, 0.0], date=True).to_dict()  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            SearchRequest(vector=[1.0, 0.0], k=0).to_dict()
+        with self.assertRaises(ValueError):
+            SearchRequest(vector=[1.0, 0.0], k=1001).to_dict()
+        with self.assertRaises(ValueError):
+            SearchRequest(vector=[1.0, 0.0], offset=-1).to_dict()
+        with self.assertRaises(ValueError):
+            SearchRequest(vector=[1.0, 0.0], categories="12").to_dict()  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            client.batch_search([{"vector": [1.0, 0.0], "k": True}])  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            client.patch_doc("acme", "x", category=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            client.batch_get_docs("acme", [])
+        with self.assertRaises(ValueError):
+            client.set_tenant_quota("acme", {"max_qps": -1})
+        with self.assertRaises(ValueError):
+            client.create_tenant_key("acme", " mk_bad")
+        with self.assertRaises(ValueError):
+            client.revoke_tenant_key("acme", "")
 
 
 if __name__ == "__main__":
