@@ -278,10 +278,10 @@ class TestMassEngineClient(unittest.TestCase):
         _MockGatewayHandler.get_db_405 = False
 
     def test_sdk_lifecycle_and_user_agent(self) -> None:
-        self.assertEqual(massengine.__version__, "1.2.2")
+        self.assertEqual(massengine.__version__, "1.2.3")
         admin = MassEngineClient(base_url=self.base_url, api_key="  admin-key  ")
         self.assertEqual(admin.health()["status"], "ok")
-        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.2.2")
+        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.2.3")
         r_ok = admin.ready()
         self.assertTrue(r_ok["ready"])
         self.assertEqual(r_ok["unavailable_shards"], [])
@@ -699,7 +699,7 @@ class TestMassEngineClient(unittest.TestCase):
     def test_api_parity_v121(self) -> None:
         default_client = MassEngineClient()
         self.assertEqual(default_client.base_url, "http://localhost:8080")
-        self.assertEqual(massengine.__version__, "1.2.2")
+        self.assertEqual(massengine.__version__, "1.2.3")
 
         # Database creation with ttl_days, time_bucket_days, append_only
         client = MassEngineClient(base_url=self.base_url, api_key="meadm_test")
