@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-SDK_VERSION = "1.2.3"
+SDK_VERSION = "1.3.0"
 USER_AGENT = f"massengine-python/{SDK_VERSION}"
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_ERROR_RESPONSE_BYTES = 65536               # 64 KiB
@@ -198,6 +198,7 @@ class Doc:
     date: Optional[int] = None
     category: Optional[int] = None
     no_ttl: bool = False
+    ttl_days: Optional[int] = None
     metadata: Optional[Dict[str, Any]] = None
     database: Optional[str] = None
     sparse_indices: Optional[Sequence[int]] = None
@@ -227,8 +228,15 @@ class Doc:
             out["date"] = _check_int(self.date, "date", 0, 65535)
         if self.category is not None:
             out["category"] = _check_int(self.category, "category", 0, 65535)
-        if _check_bool(self.no_ttl, "no_ttl"):
+        no_ttl_val = _check_bool(self.no_ttl, "no_ttl")
+        if no_ttl_val:
             out["no_ttl"] = True
+        if self.ttl_days is not None:
+            ttl_val = _check_int(self.ttl_days, "ttl_days", 0, 65535)
+            if no_ttl_val and ttl_val > 0:
+                raise ValueError("cannot specify both no_ttl and ttl_days > 0")
+            if ttl_val > 0:
+                out["ttl_days"] = ttl_val
         if self.metadata is not None:
             out["metadata"] = self.metadata
         return out
@@ -540,8 +548,15 @@ class MassEngineClient:
             out["date"] = _check_int(d["date"], "date", 0, 65535)
         if d.get("category") is not None:
             out["category"] = _check_int(d["category"], "category", 0, 65535)
+        no_ttl_val = False
         if "no_ttl" in d and d["no_ttl"] is not None:
-            out["no_ttl"] = _check_bool(d["no_ttl"], "no_ttl")
+            no_ttl_val = _check_bool(d["no_ttl"], "no_ttl")
+            out["no_ttl"] = no_ttl_val
+        if d.get("ttl_days") is not None:
+            ttl_val = _check_int(d["ttl_days"], "ttl_days", 0, 65535)
+            if no_ttl_val and ttl_val > 0:
+                raise ValueError("cannot specify both no_ttl and ttl_days > 0")
+            out["ttl_days"] = ttl_val
         return out
 
     def ingest(
@@ -710,9 +725,11 @@ class MassEngineClient:
         metadata: Optional[Dict[str, Any]] = None,
         date: Optional[int] = None,
         category: Optional[int] = None,
+        ttl_days: Optional[int] = None,
+        no_ttl: Optional[bool] = None,
         replace_metadata: bool = False,
     ) -> Dict[str, Any]:
-        """Updates a document's metadata, date, or category in place without re-embedding."""
+        """Updates a document's metadata, date, category, or TTL settings in place without re-embedding."""
         db = self._validate_optional_database(database)
         body: Dict[str, Any] = {}
         if db:
@@ -723,6 +740,15 @@ class MassEngineClient:
             body["date"] = _check_int(date, "date", 0, 65535)
         if category is not None:
             body["category"] = _check_int(category, "category", 0, 65535)
+        no_ttl_val = False
+        if no_ttl is not None:
+            no_ttl_val = _check_bool(no_ttl, "no_ttl")
+            body["no_ttl"] = no_ttl_val
+        if ttl_days is not None:
+            ttl_val = _check_int(ttl_days, "ttl_days", 0, 65535)
+            if no_ttl_val and ttl_val > 0:
+                raise ValueError("cannot specify both no_ttl and ttl_days > 0")
+            body["ttl_days"] = ttl_val
         if _check_bool(replace_metadata, "replace_metadata"):
             body["replace_metadata"] = True
         return self._request_json("PATCH", self._doc_path(tenant, doc_id), body)
@@ -855,6 +881,7 @@ class MassEngineClient:
         mode: str = "",
         ttl_days: int = 0,
         time_bucket_days: int = 0,
+        hot_days: int = 0,
         append_only: bool = False,
     ) -> Dict[str, Any]:
         """Creates or updates a named database under `tenant` (or the bound `mk_...` key's tenant)."""
@@ -864,6 +891,7 @@ class MassEngineClient:
         rf_val = _check_int(rf, "rf", 0)
         ttl_val = _check_int(ttl_days, "ttl_days", 0, 65535)
         tb_val = _check_int(time_bucket_days, "time_bucket_days", 0, 3650)
+        hot_val = _check_int(hot_days, "hot_days", 0, 65535)
         ao_val = _check_bool(append_only, "append_only")
         path = "/v1/databases" if esc_tenant == "" else f"/v1/tenants/{esc_tenant}/databases"
         body: Dict[str, Any] = {"database": database}
@@ -879,6 +907,8 @@ class MassEngineClient:
             body["ttl_days"] = ttl_val
         if tb_val > 0:
             body["time_bucket_days"] = tb_val
+        if hot_val > 0:
+            body["hot_days"] = hot_val
         if ao_val:
             body["append_only"] = True
         resp = self._request_json("POST", path, body)

@@ -278,10 +278,10 @@ class TestMassEngineClient(unittest.TestCase):
         _MockGatewayHandler.get_db_405 = False
 
     def test_sdk_lifecycle_and_user_agent(self) -> None:
-        self.assertEqual(massengine.__version__, "1.2.3")
+        self.assertEqual(massengine.__version__, "1.3.0")
         admin = MassEngineClient(base_url=self.base_url, api_key="  admin-key  ")
         self.assertEqual(admin.health()["status"], "ok")
-        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.2.3")
+        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.3.0")
         r_ok = admin.ready()
         self.assertTrue(r_ok["ready"])
         self.assertEqual(r_ok["unavailable_shards"], [])
@@ -699,9 +699,9 @@ class TestMassEngineClient(unittest.TestCase):
     def test_api_parity_v121(self) -> None:
         default_client = MassEngineClient()
         self.assertEqual(default_client.base_url, "http://localhost:8080")
-        self.assertEqual(massengine.__version__, "1.2.3")
+        self.assertEqual(massengine.__version__, "1.3.0")
 
-        # Database creation with ttl_days, time_bucket_days, append_only
+        # Database creation with ttl_days, time_bucket_days, hot_days, append_only
         client = MassEngineClient(base_url=self.base_url, api_key="meadm_test")
         _MockGatewayHandler.recorded_bodies.clear()
         _MockGatewayHandler.recorded_paths.clear()
@@ -711,12 +711,26 @@ class TestMassEngineClient(unittest.TestCase):
             data_type="int8",
             ttl_days=30,
             time_bucket_days=1,
+            hot_days=2,
             append_only=True,
         )
         db_body = json.loads(_MockGatewayHandler.recorded_bodies[-1])
         self.assertEqual(db_body["ttl_days"], 30)
         self.assertEqual(db_body["time_bucket_days"], 1)
+        self.assertEqual(db_body["hot_days"], 2)
         self.assertTrue(db_body["append_only"])
+
+        # Per-record ttl_days and conflict validation
+        d_ttl = Doc(id="ttl-doc", vector=[1.0, 0.0], ttl_days=365).to_dict()
+        self.assertEqual(d_ttl["ttl_days"], 365)
+        with self.assertRaises(ValueError):
+            Doc(id="bad", vector=[1.0, 0.0], no_ttl=True, ttl_days=30).to_dict()
+        with self.assertRaises(ValueError):
+            client.ingest("acme", [{"id": "bad", "vector": [1.0, 0.0], "no_ttl": True, "ttl_days": 30}])
+        with self.assertRaises(ValueError):
+            client.patch_doc("acme", "d1", no_ttl=True, ttl_days=60)
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "d", hot_days=70000)
 
         # Doc with doc_id (without string id) and no_ttl + batch_size on import_tenant
         imported = client.import_tenant(
