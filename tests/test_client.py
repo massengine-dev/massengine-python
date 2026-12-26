@@ -278,10 +278,10 @@ class TestMassEngineClient(unittest.TestCase):
         _MockGatewayHandler.get_db_405 = False
 
     def test_sdk_lifecycle_and_user_agent(self) -> None:
-        self.assertEqual(massengine.__version__, "1.3.0")
+        self.assertEqual(massengine.__version__, "1.4.0")
         admin = MassEngineClient(base_url=self.base_url, api_key="  admin-key  ")
         self.assertEqual(admin.health()["status"], "ok")
-        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.3.0")
+        self.assertEqual(_MockGatewayHandler.last_user_agent, "massengine-python/1.4.0")
         r_ok = admin.ready()
         self.assertTrue(r_ok["ready"])
         self.assertEqual(r_ok["unavailable_shards"], [])
@@ -699,7 +699,7 @@ class TestMassEngineClient(unittest.TestCase):
     def test_api_parity_v121(self) -> None:
         default_client = MassEngineClient()
         self.assertEqual(default_client.base_url, "http://localhost:8080")
-        self.assertEqual(massengine.__version__, "1.3.0")
+        self.assertEqual(massengine.__version__, "1.4.0")
 
         # Database creation with ttl_days, time_bucket_days, hot_days, append_only
         client = MassEngineClient(base_url=self.base_url, api_key="meadm_test")
@@ -810,6 +810,47 @@ class TestMassEngineClient(unittest.TestCase):
             client.create_tenant_key("acme", " mk_bad")
         with self.assertRaises(ValueError):
             client.revoke_tenant_key("acme", "")
+
+    def test_v140_dim_nottl_precision_text_and_iter_export(self) -> None:
+        client = MassEngineClient(base_url=self.base_url, api_key="meadm_test")
+        _MockGatewayHandler.recorded_bodies.clear()
+        client.create_database("acme", "archive", dim=1024, metric="cosine", no_ttl=True)
+        db_body = json.loads(_MockGatewayHandler.recorded_bodies[-1])
+        self.assertEqual(db_body["dim"], 1024)
+        self.assertEqual(db_body["metric"], "cosine")
+        self.assertTrue(db_body["no_ttl"])
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "bad", no_ttl=True, ttl_days=30)
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "bad", dim=99999)
+        with self.assertRaises(ValueError):
+            client.create_database("acme", "bad", metric="manhattan")
+
+        d_txt = Doc(id="t1", vector=[1.0, 0.0], text="searchable body").to_dict()
+        self.assertEqual(d_txt["text"], "searchable body")
+        sr_prec = SearchRequest(vector=[1.0, 0.0], k=5, precision="exact").to_dict()
+        self.assertEqual(sr_prec["precision"], "exact")
+        with self.assertRaises(ValueError):
+            SearchRequest(vector=[1.0, 0.0], k=5, precision="invalid").to_dict()
+
+        _MockGatewayHandler.recorded_bodies.clear()
+        client.patch_doc(
+            "acme",
+            "t1",
+            clear_text=True,
+            sparse_indices=[5],
+            sparse_values=[1.5],
+        )
+        patch_body = json.loads(_MockGatewayHandler.recorded_bodies[-1])
+        self.assertIn("text", patch_body)
+        self.assertIsNone(patch_body["text"])
+        self.assertEqual(patch_body["sparse_indices"], [5])
+        with self.assertRaises(ValueError):
+            client.patch_doc("acme", "t1", text="hi", clear_text=True)
+
+        tiny_client = MassEngineClient(base_url=self.base_url, api_key="meadm_test", max_response_bytes=16)
+        streamed = list(tiny_client.iter_export_tenant("acme"))
+        self.assertGreaterEqual(len(streamed), 1)
 
 
 if __name__ == "__main__":

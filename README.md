@@ -74,7 +74,10 @@ print(usage)
 Create isolated databases within a tenant and scope operations using `database=` (pass `tenant=""` when authenticating with a tenant-scoped `mk_...` key):
 
 ```python
-client.create_database("", "analytics", data_type="int8", ttl_days=30, time_bucket_days=1, append_only=True)
+client.create_database("", "analytics", dim=1024, metric="cosine", num_shards=4, rf=2, ttl_days=30, hot_days=7)
+
+# Permanent archival database (never expires regardless of cluster default TTL):
+client.create_database("", "archive", dim=1024, no_ttl=True)
 
 client.ingest(
     "",

@@ -6,21 +6,25 @@ from dataclasses import dataclass
 import json
 import math
 import ssl
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.parse
 import urllib.request
 
-SDK_VERSION = "1.3.0"
+SDK_VERSION = "1.4.0"
 USER_AGENT = f"massengine-python/{SDK_VERSION}"
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_ERROR_RESPONSE_BYTES = 65536               # 64 KiB
 _MAX_LINE_READ_CHUNK = 4 * 1024 * 1024
+_MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024      # 16 MiB
 _MAX_SPARSE_TERMS = 65536
+_MAX_VECTOR_DIM = 65536
 _MAX_DOC_ID = (1 << 43) - 2
 _MAX_COORD_ABS = 1e15
 _MAX_BATCH_SEARCH_SIZE = 4096
 _MAX_BATCH_GET_SIZE = 1000
+_VALID_PRECISIONS = ("turbo", "balanced", "high", "exact")
+_VALID_METRICS = ("cosine", "dot", "inner_product", "ip", "l2", "euclidean")
 
 
 class MassEngineError(Exception):
@@ -188,6 +192,18 @@ def _validate_effort(val: Any) -> int:
     return val
 
 
+def _validate_precision(val: Any) -> str:
+    if not isinstance(val, str) or val not in _VALID_PRECISIONS:
+        raise ValueError("precision must be one of turbo, balanced, high, or exact")
+    return val
+
+
+def _validate_metric(val: Any) -> str:
+    if not isinstance(val, str) or val.strip().lower() not in _VALID_METRICS:
+        raise ValueError("metric must be cosine, dot, or l2")
+    return val.strip()
+
+
 @dataclass
 class Doc:
     """Represents a document for ingestion or export."""
@@ -199,6 +215,7 @@ class Doc:
     category: Optional[int] = None
     no_ttl: bool = False
     ttl_days: Optional[int] = None
+    text: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
     database: Optional[str] = None
     sparse_indices: Optional[Sequence[int]] = None
@@ -221,6 +238,11 @@ class Doc:
         if sparse is not None:
             out["sparse_indices"] = sparse[0]
             out["sparse_values"] = sparse[1]
+        if self.text is not None:
+            if not isinstance(self.text, str):
+                raise ValueError("text must be a string")
+            if self.text != "":
+                out["text"] = self.text
         if self.database:
             _validate_identifier(self.database, "database")
             out["database"] = self.database
@@ -258,6 +280,7 @@ class SearchRequest:
     offset: int = 0
     min_score: Optional[float] = None
     effort: Optional[int] = None
+    precision: Optional[str] = None
     rerank_pool: Optional[int] = None
     nprobe: Optional[int] = None
     skip_meta: bool = False
@@ -306,6 +329,8 @@ class SearchRequest:
             out["min_score"] = _validate_min_score(self.min_score)
         if self.effort is not None:
             out["effort"] = _validate_effort(self.effort)
+        if self.precision is not None and self.precision != "":
+            out["precision"] = _validate_precision(self.precision)
         if self.rerank_pool is not None:
             rp_val = _check_int(self.rerank_pool, "rerank_pool", 0)
             if rp_val > 0:
@@ -542,6 +567,9 @@ class MassEngineClient:
             if sparse is not None:
                 out["sparse_indices"] = sparse[0]
                 out["sparse_values"] = sparse[1]
+        if d.get("text") is not None:
+            if not isinstance(d["text"], str):
+                raise ValueError("text must be a string")
         if d.get("database"):
             cls._esc_database(d["database"])
         if d.get("date") is not None:
@@ -593,6 +621,7 @@ class MassEngineClient:
         offset: int = 0,
         min_score: Optional[float] = None,
         effort: Optional[int] = None,
+        precision: Optional[str] = None,
         rerank_pool: Optional[int] = None,
         nprobe: Optional[int] = None,
         skip_meta: bool = False,
@@ -617,6 +646,7 @@ class MassEngineClient:
             offset=offset,
             min_score=min_score,
             effort=effort,
+            precision=precision,
             rerank_pool=rerank_pool,
             nprobe=nprobe,
             skip_meta=skip_meta,
@@ -692,6 +722,8 @@ class MassEngineClient:
                     q_copy["min_score"] = _validate_min_score(q_copy["min_score"])
                 if q_copy.get("effort") is not None:
                     q_copy["effort"] = _validate_effort(q_copy["effort"])
+                if q_copy.get("precision") is not None and q_copy.get("precision") != "":
+                    q_copy["precision"] = _validate_precision(q_copy["precision"])
                 if q_copy.get("tenant"):
                     self._esc_tenant(q_copy["tenant"])
                 if q_copy.get("database"):
@@ -723,19 +755,36 @@ class MassEngineClient:
         *,
         database: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        text: Optional[str] = None,
+        clear_text: bool = False,
+        sparse_indices: Optional[Sequence[int]] = None,
+        sparse_values: Optional[Sequence[float]] = None,
         date: Optional[int] = None,
         category: Optional[int] = None,
         ttl_days: Optional[int] = None,
         no_ttl: Optional[bool] = None,
         replace_metadata: bool = False,
     ) -> Dict[str, Any]:
-        """Updates a document's metadata, date, category, or TTL settings in place without re-embedding."""
+        """Updates a document's metadata, text, sparse vector, date, category, or TTL settings in place."""
         db = self._validate_optional_database(database)
+        clear_txt = _check_bool(clear_text, "clear_text")
+        if clear_txt and text is not None:
+            raise ValueError("cannot specify both text and clear_text=True")
+        sparse = _validate_sparse(sparse_indices, sparse_values)
         body: Dict[str, Any] = {}
         if db:
             body["database"] = db
         if metadata is not None:
             body["metadata"] = metadata
+        if clear_txt:
+            body["text"] = None
+        elif text is not None:
+            if not isinstance(text, str):
+                raise ValueError("text must be a string")
+            body["text"] = text
+        if sparse is not None:
+            body["sparse_indices"] = sparse[0]
+            body["sparse_values"] = sparse[1]
         if date is not None:
             body["date"] = _check_int(date, "date", 0, 65535)
         if category is not None:
@@ -816,8 +865,47 @@ class MassEngineClient:
         except urllib.error.HTTPError as e:
             raise self._decode_error(e) from None
 
+    def iter_export_tenant(self, tenant: str = "", *, database: str = "") -> Iterator[Dict[str, Any]]:
+        """Streams live documents belonging to `tenant` line-by-line via NDJSON in constant memory."""
+        esc_tenant = self._validate_optional_tenant(tenant)
+        base_path = "/v1/export" if esc_tenant == "" else f"/v1/tenants/{esc_tenant}/export"
+        path = self._append_db_query(base_path, database)
+        req = urllib.request.Request(
+            url=f"{self.base_url}{path}",
+            headers=self._headers(None),
+            method="GET",
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                if status < 200 or status >= 300:
+                    raw_err = resp.read(MAX_ERROR_RESPONSE_BYTES).decode("utf-8", errors="replace")
+                    raise MassEngineError(status, _extract_error_message(raw_err))
+                buf = b""
+                while True:
+                    chunk: bytes = resp.readline(_MAX_LINE_READ_CHUNK)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if len(buf) > _MAX_STREAM_LINE_BYTES:
+                        raise MassEngineError(
+                            status,
+                            f"NDJSON record exceeds maximum line length ({_MAX_STREAM_LINE_BYTES} bytes)",
+                        )
+                    if buf.endswith(b"\n"):
+                        line = buf.decode("utf-8").strip()
+                        buf = b""
+                        if line:
+                            yield json.loads(line)
+                if buf:
+                    line = buf.decode("utf-8").strip()
+                    if line:
+                        yield json.loads(line)
+        except urllib.error.HTTPError as e:
+            raise self._decode_error(e) from None
+
     def export_tenant(self, tenant: str = "", *, database: str = "") -> List[Dict[str, Any]]:
-        """Exports live documents belonging to `tenant` via streaming NDJSON."""
+        """Exports live documents belonging to `tenant` via streaming NDJSON (prefer `iter_export_tenant` for multi-GB corpora)."""
         esc_tenant = self._validate_optional_tenant(tenant)
         base_path = "/v1/export" if esc_tenant == "" else f"/v1/tenants/{esc_tenant}/export"
         path = self._append_db_query(base_path, database)
@@ -877,8 +965,11 @@ class MassEngineClient:
         *,
         num_shards: int = 0,
         rf: int = 0,
+        dim: int = 0,
+        metric: str = "",
         data_type: str = "",
         mode: str = "",
+        no_ttl: bool = False,
         ttl_days: int = 0,
         time_bucket_days: int = 0,
         hot_days: int = 0,
@@ -889,7 +980,12 @@ class MassEngineClient:
         self._esc_database(database)
         ns_val = _check_int(num_shards, "num_shards", 0)
         rf_val = _check_int(rf, "rf", 0)
+        dim_val = _check_int(dim, "dim", 0, _MAX_VECTOR_DIM)
+        no_ttl_val = _check_bool(no_ttl, "no_ttl")
         ttl_val = _check_int(ttl_days, "ttl_days", 0, 65535)
+        if no_ttl_val and ttl_val > 0:
+            raise ValueError("cannot specify both no_ttl=True and ttl_days > 0")
+        metric_val = _validate_metric(metric) if metric != "" else ""
         tb_val = _check_int(time_bucket_days, "time_bucket_days", 0, 3650)
         hot_val = _check_int(hot_days, "hot_days", 0, 65535)
         ao_val = _check_bool(append_only, "append_only")
@@ -899,10 +995,16 @@ class MassEngineClient:
             body["num_shards"] = ns_val
         if rf_val > 0:
             body["rf"] = rf_val
+        if dim_val > 0:
+            body["dim"] = dim_val
+        if metric_val:
+            body["metric"] = metric_val
         if data_type:
             body["data_type"] = data_type
         if mode:
             body["mode"] = mode
+        if no_ttl_val:
+            body["no_ttl"] = True
         if ttl_val > 0:
             body["ttl_days"] = ttl_val
         if tb_val > 0:
